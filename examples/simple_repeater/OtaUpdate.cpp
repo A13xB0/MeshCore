@@ -35,7 +35,7 @@ struct ZInflater {
   size_t dict_ofs = 0;   // write position in the 32 KB wrapping dictionary
   bool done = false;
 };
-#elif !defined(ARDUINO)
+#elif !defined(ARDUINO) && !defined(MESHCORE_HOST_VARIANT)
 #define OTA_HAS_INFLATER
 #include <zlib.h>
 struct ZInflater {
@@ -629,6 +629,81 @@ public:
 
 // SHA-256 over `size` bytes of one slot, read in 1 KB slices. Shared by the
 // OP_END verification (staged) and hashRunningImage() (running).
+#if defined(MESHCORE_HOST_VARIANT)
+// The MeshBench host build (meshcore-native's variants/host) runs this
+// firmware as a process in a simulated mesh, with a per-node directory behind
+// FILESYSTEM. Both slots are files in it: /ota/running.bin is the image the
+// node reports as running (put a real release .bin there to delta against it)
+// and /ota/staged.bin is what a transfer writes. Apply renames staged over
+// running and keeps the old one as /ota/previous.bin for rollback. The host
+// board's reboot() returns, so the process keeps running the same code: this
+// exercises staging, verification and the swap, not a boot of the new image.
+class HostSlotIo : public OtaSlotIo {
+  FILESYSTEM* _fs;
+  uint32_t _size = 0;
+  static constexpr const char* kRunning = "/ota/running.bin";
+  static constexpr const char* kStaged = "/ota/staged.bin";
+  static constexpr const char* kPrevious = "/ota/previous.bin";
+
+  uint32_t fileSize(const char* path) const {
+    if (!_fs->exists(path)) return 0;
+    File f = _fs->open(path, FILE_O_READ);
+    if (!f) return 0;
+    uint32_t n = (uint32_t)f.size();
+    f.close();
+    return n;
+  }
+  bool readAt(const char* path, uint32_t off, uint8_t* out, size_t len) const {
+    File f = _fs->open(path, FILE_O_READ);
+    if (!f) return false;
+    bool ok = f.seek(off) && f.read(out, len) == (int)len;
+    f.close();
+    return ok;
+  }
+
+public:
+  explicit HostSlotIo(FILESYSTEM* fs) : _fs(fs) { _fs->mkdir("/ota"); }
+  // SenseCAP Solar's QSPI staging slot: images the size of real releases fit.
+  uint32_t slotSize() const override { return 798720; }
+  uint32_t sourceSize() const override { return fileSize(kRunning); }
+  bool beginWrite(uint32_t image_size) override {
+    _fs->remove(kStaged);
+    File f = _fs->open(kStaged, FILE_O_WRITE);
+    if (!f) return false;
+    f.close();
+    _size = image_size;
+    return true;
+  }
+  bool append(const uint8_t* data, size_t len) override {
+    File f = _fs->open(kStaged, FILE_O_WRITE);   // opens at the end
+    if (!f) return false;
+    bool ok = f.write(data, len) == len;
+    f.close();
+    return ok;
+  }
+  bool readSource(uint32_t off, uint8_t* out, size_t len) override {
+    return readAt(kRunning, off, out, len);
+  }
+  bool readStaged(uint32_t off, uint8_t* out, size_t len) override {
+    return readAt(kStaged, off, out, len);
+  }
+  bool endWrite() override { return fileSize(kStaged) == _size; }
+  void abortWrite() override { _fs->remove(kStaged); }
+  bool setInactiveAsBoot() override {
+    if (!_fs->exists(kStaged)) return false;
+    _fs->remove(kPrevious);
+    if (_fs->exists(kRunning) && !_fs->rename(kRunning, kPrevious)) return false;
+    return _fs->rename(kStaged, kRunning);
+  }
+  bool requestBootPrevious() override {
+    if (!_fs->exists(kPrevious)) return false;
+    _fs->remove(kStaged);
+    if (_fs->exists(kRunning) && !_fs->rename(kRunning, kStaged)) return false;
+    return _fs->rename(kPrevious, kRunning);
+  }
+};
+#endif
+
 static bool hashSlot(OtaSlotIo* io, bool staged, uint32_t start, uint32_t size, uint8_t out[32]) {
   SHA256 sha;
   uint8_t buf[1024];
@@ -655,7 +730,11 @@ static bool slotRead(OtaSlotIo* io, bool staged, uint32_t off, uint8_t* out, siz
 // exactly what an update wrote — the .bin length — not the erase-filled
 // partition. Returns 0 when the bytes are not an ESP app image.
 static uint32_t runningImageLength(OtaSlotIo* io) {
-#if defined(NRF52_OTA) || defined(NRF52_OTA_QSPI)
+#if defined(MESHCORE_HOST_VARIANT)
+  // The simulator's running image is a plain file holding a real release .bin,
+  // so its length is the file's and its hash is the release's own SHA-256.
+  return io->sourceSize();
+#elif defined(NRF52_OTA) || defined(NRF52_OTA_QSPI)
   (void)io;
   // The nRF52 image is contiguous flash from the app base to the end of
   // initialized data: text plus the data image it carries. This is the .bin
@@ -700,7 +779,7 @@ static uint32_t runningImageLength(OtaSlotIo* io) {
 // false when the slot does not hold a recognisable image. nRF52 images carry
 // no appended digest, so the hash is just the image bytes.
 static bool hashRunningImage(OtaSlotIo* io, uint8_t out[32], uint32_t* hashed_len = nullptr) {
-#if defined(NRF52_OTA) || defined(NRF52_OTA_QSPI)
+#if defined(NRF52_OTA) || defined(NRF52_OTA_QSPI) || defined(MESHCORE_HOST_VARIANT)
   const uint32_t len = runningImageLength(io);
   if (len == 0) return false;
   if (!hashSlot(io, /*staged=*/false, 0, len, out)) return false;
@@ -770,6 +849,8 @@ void OtaUpdate::begin(FILESYSTEM* fs, BatteryGate* gate, mesh::MainBoard* board,
   if (_io == nullptr) _io = new QspiSlotIo();   // lives for the board's lifetime
 #elif defined(NRF52_OTA)
   if (_io == nullptr) _io = new NrfSlotIo();   // lives for the board's lifetime
+#elif defined(MESHCORE_HOST_VARIANT)
+  if (_io == nullptr && fs != nullptr) _io = new HostSlotIo(fs);
 #endif
 
   adoptPendVerdict();
@@ -945,8 +1026,9 @@ size_t OtaUpdate::buildStatusReport(uint8_t* out) {
   putLe32(p + OTA_STATUS_SIZE_OFF, _size);
   putLe32(p + OTA_STATUS_WRITTEN_OFF, _written);
   putLe16(p + OTA_STATUS_EXPECT_OFF, _expect);
-#if defined(NRF52_OTA) || defined(NRF52_OTA_QSPI)
-  // No inflater on nRF52: OP_LITERAL_Z is refused, so do not advertise it.
+#if defined(NRF52_OTA) || defined(NRF52_OTA_QSPI) || defined(MESHCORE_HOST_VARIANT)
+  // No inflater on nRF52 (or the simulator build standing in for one):
+  // OP_LITERAL_Z is refused, so do not advertise it.
   p[OTA_STATUS_CODECS_OFF] = 0;
 #else
   p[OTA_STATUS_CODECS_OFF] = _io == nullptr ? 0 : OTA_CODEC_DEFLATE;
@@ -1505,6 +1587,8 @@ void OtaUpdate::earlyBootCheck(FILESYSTEM* fs, mesh::MainBoard* board) {
   if (_io == nullptr) _io = new QspiSlotIo();
 #elif defined(NRF52_OTA)
   if (_io == nullptr) _io = new NrfSlotIo();
+#elif defined(MESHCORE_HOST_VARIANT)
+  if (_io == nullptr) _io = new HostSlotIo(fs);
 #endif
   uint8_t attempts = bumpPendAttempts();
   if (attempts == 0) return;                     // nothing owed

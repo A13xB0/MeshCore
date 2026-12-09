@@ -221,6 +221,12 @@
 #define OTA_LZ_CODEC_SHIFT 2
 #define OTA_LZ_CODEC_MASK  0x1C
 
+// The MeshBench host build has no PlatformIO environment to name it. It gets
+// one of its own, so an app arms it with target id sha256("meshbench_host").
+#if defined(MESHCORE_HOST_VARIANT) && !defined(OTA_PIO_ENV)
+#define OTA_PIO_ENV "meshbench_host"
+#endif
+
 #define OTA_MAGIC0     0x4F          // 'O'
 #define OTA_MAGIC1     0x54          // 'T'
 
