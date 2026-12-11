@@ -65,6 +65,14 @@
 
 #define REQ_TYPE_SUBSCRIBE           0x08
 #define REQ_TYPE_UNSUBSCRIBE         0x09
+#define REQ_TYPE_ROUTE_DISCOVER     0xA1     // by flood: report every route it reached us by; direct: resend that report
+#define REQ_TYPE_SET_RETURN_PATH    0xA2     // admin: the path we answer this client by
+
+// How long a route discovery listens for more copies of the request. A copy
+// relayed over several hops trails the first by its relays' delays.
+#define ROUTE_DISCOVER_WINDOW_MS    8000
+// Between the report's copies, one per route, so they do not collide.
+#define ROUTE_REPORT_STAGGER_MS     1500
 
 #define RESP_SERVER_LOGIN_OK        0 // response to ANON_REQ
 
@@ -308,6 +316,16 @@ int MyMesh::handleRequest(ClientInfo *sender, uint32_t sender_timestamp, uint8_t
     if (rlen == 0) return 0;   // non-ask op (or nothing accepted): no response, like any unknown REQ
     memcpy(&reply_data[4], report, rlen);
     return 4 + (int)rlen;
+  }
+
+  if (payload_len >= 2 && payload[0] == REQ_TYPE_SET_RETURN_PATH && sender->isAdmin()) {
+    uint8_t path_len;
+    const uint8_t* path;
+    if (!mesh::parsePathBody(&payload[1], payload_len - 1, &path_len, &path)) return 0;
+    sender->out_path_len = mesh::Packet::copyPath(sender->out_path, path, path_len);
+    dirty_contacts_expiry = futureMillis(LAZY_CONTACTS_WRITE_DELAY);
+    reply_data[4] = 0;   // OK; answered by the path just set
+    return 5;
   }
 
   if (payload[0] == REQ_TYPE_GET_STATUS) {  // guests can also access this now
@@ -983,6 +1001,30 @@ void MyMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int sender_idx, 
     memcpy(&timestamp, data, 4);
 
     if (timestamp > client->last_req_timestamp) { // prevent replay attacks
+      if (len > 4 && data[4] == REQ_TYPE_ROUTE_DISCOVER) {
+        // Only a flood finds routes. Answered when the window closes, along
+        // each route found, and never by flood.
+        if (!packet->isRouteFlood()) {
+          // Sent direct, it asks for the last result again: a report lost on
+          // the way back costs a direct request, not another flood.
+          if (!route_discovery.active() && route_discovery.count() > 0 &&
+              memcmp(route_discovery_client, client->id.pub_key, PUB_KEY_SIZE) == 0) {
+            route_discovery_tag = timestamp;
+            sendRouteDiscoveryReport();
+          }
+          client->last_req_timestamp = timestamp;
+          return;
+        }
+        uint8_t hash[MAX_HASH_SIZE];
+        packet->calculatePacketHash(hash);
+        route_discovery.begin(hash, futureMillis(ROUTE_DISCOVER_WINDOW_MS));
+        route_discovery.add(packet->path_len, packet->path);
+        memcpy(route_discovery_client, client->id.pub_key, PUB_KEY_SIZE);
+        route_discovery_tag = timestamp;
+        client->last_req_timestamp = timestamp;
+        client->last_activity = getRTCClock()->getCurrentTime();
+        return;
+      }
       int reply_len = handleRequest(client, timestamp, &data[4], len - 4);
       if (reply_len == 0) return; // invalid command
 
@@ -1076,6 +1118,35 @@ void MyMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int sender_idx, 
     } else {
       MESH_DEBUG_PRINTLN("onPeerDataRecv: possible replay attack detected");
     }
+  }
+}
+
+void MyMesh::onFloodDuplicate(mesh::Packet *packet) {
+  if (!route_discovery.active()) return;
+  uint8_t hash[MAX_HASH_SIZE];
+  packet->calculatePacketHash(hash);
+  if (route_discovery.matches(hash)) route_discovery.add(packet->path_len, packet->path);
+}
+
+void MyMesh::sendRouteDiscoveryReport() {
+  route_discovery.end();
+  ClientInfo* client = acl.getClient(route_discovery_client, PUB_KEY_SIZE);
+  if (client == NULL || route_discovery.count() == 0) return;
+
+  memcpy(reply_data, &route_discovery_tag, 4);   // the request's own timestamp, as every response carries
+  // Room for the cipher's block padding and the datagram's own header.
+  size_t n = route_discovery.encode(&reply_data[4], MAX_PACKET_PAYLOAD - 4 - 32);
+  if (n == 0) return;
+
+  // One copy along each route, reversed: whichever the client hears tells it
+  // that route works back as well as out. They carry the same payload, so the
+  // client keeps the first and drops the rest.
+  for (int i = 0; i < route_discovery.count(); i++) {
+    const auto& r = route_discovery.route(i);
+    uint8_t back[MAX_PATH_SIZE];
+    uint8_t back_len = mesh::reversePath(back, r.path, r.path_len);
+    mesh::Packet* reply = createDatagram(PAYLOAD_TYPE_RESPONSE, client->id, client->shared_secret, reply_data, 4 + n);
+    if (reply) sendDirect(reply, back, back_len, SERVER_RESPONSE_DELAY + i * ROUTE_REPORT_STAGGER_MS);
   }
 }
 
@@ -1935,6 +2006,10 @@ void MyMesh::loop() {
   // pending config save. Runs before the advert branches so the ID decision
   // below sees this pass's state.
   ham.loop(millis(), _fs, hamAdvertName());
+
+  if (route_discovery.active() && millisHasNowPassed(route_discovery.closeAt())) {
+    sendRouteDiscoveryReport();
+  }
 
   if (next_flood_advert && millisHasNowPassed(next_flood_advert)) {
     sendSelfAdvertisement(0, true);
