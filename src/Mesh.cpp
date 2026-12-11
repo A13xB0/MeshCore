@@ -191,6 +191,10 @@ DispatcherAction Mesh::onRecvPacket(Packet* pkt) {
           }
         }
         action = routeRecvPacket(pkt);
+      } else if (pkt->getPayloadType() == PAYLOAD_TYPE_REQ && pkt->isRouteFlood() && self_id.isHashMatch(&dest_hash)) {
+        // Another copy of a flood request for this node, by another route.
+        // Not acted on as a request; a subclass may want to know its path.
+        onFloodDuplicate(pkt);
       }
       break;
     }
