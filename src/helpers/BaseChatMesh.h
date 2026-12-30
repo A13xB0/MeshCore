@@ -131,6 +131,7 @@ protected:
 
   // storage concepts, for sub-classes to override/implement
   virtual int  getBlobByKey(const uint8_t key[], int key_len, uint8_t dest_buf[]) { return 0; }  // not implemented
+  bool isAdvertStored(const mesh::Identity& id, uint32_t timestamp, const uint8_t* app_data, size_t app_data_len);
   virtual bool putBlobByKey(const uint8_t key[], int key_len, const uint8_t src_buf[], int len) { return false; }
 
   // Mesh overrides
