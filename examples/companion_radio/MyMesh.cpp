@@ -110,6 +110,7 @@
 #define DIRECT_SEND_PERHOP_FACTOR       6.0f
 #define DIRECT_SEND_PERHOP_EXTRA_MILLIS 250
 #define LAZY_CONTACTS_WRITE_DELAY       5000
+#define HEARD_CONTACTS_WRITE_DELAY      (12*60*60*1000UL)   // for contacts merely heard again
 
 #define PUBLIC_GROUP_PSK                "izOH6cXN6mrJ5e26oRXNcg=="
 
@@ -390,7 +391,12 @@ void MyMesh::onDiscoveredContact(ContactInfo &contact, bool is_new, uint8_t path
 
   if (_listener) _listener->onDiscoveredContact(contact, is_new, path_len, path);
 
-  if (!is_new) dirty_contacts_expiry = futureMillis(LAZY_CONTACTS_WRITE_DELAY); // only schedule lazy write for contacts that are in contacts[]
+  // a save rewrites every contact, so one being heard again can wait
+  if (!is_new && !heard_contacts_expiry) heard_contacts_expiry = futureMillis(HEARD_CONTACTS_WRITE_DELAY);
+}
+
+void MyMesh::onContactAdded(const ContactInfo& contact) {
+  dirty_contacts_expiry = futureMillis(LAZY_CONTACTS_WRITE_DELAY);
 }
 
 void MyMesh::onContactPathUpdated(const ContactInfo &contact) {
@@ -899,7 +905,7 @@ MyMesh::MyMesh(mesh::Radio &radio, mesh::RNG &rng, mesh::RTCClock &rtc, SimpleMe
   clearPendingReqs();
   next_ack_idx = 0;
   sign_data = NULL;
-  dirty_contacts_expiry = 0;
+  dirty_contacts_expiry = heard_contacts_expiry = 0;
   memset(advert_paths, 0, sizeof(advert_paths));
   memset(send_scope.key, 0, sizeof(send_scope.key));
   send_unscoped = false;
@@ -1506,9 +1512,7 @@ void MyMesh::handleCmdFrame(size_t len) {
       writeOKFrame();
     }
   } else if (cmd_frame[0] == CMD_REBOOT && memcmp(&cmd_frame[1], "reboot", 6) == 0) {
-    if (dirty_contacts_expiry) { // is there are pending dirty contacts write needed?
-      saveContacts();
-    }
+    savePending();
     board.reboot();
   } else if (cmd_frame[0] == CMD_GET_BATT_AND_STORAGE) {
     uint8_t reply[11];
@@ -2064,6 +2068,11 @@ static bool save_filter(const ContactInfo& c) {
 
 void MyMesh::saveContacts() {
   _store->saveContacts(this, save_filter);
+  dirty_contacts_expiry = heard_contacts_expiry = 0;
+}
+
+void MyMesh::savePending() {
+  if (dirty_contacts_expiry || heard_contacts_expiry) saveContacts();
 }
 
 void MyMesh::enterCLIRescue() {
@@ -2099,11 +2108,13 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
   }
 
   if (strcmp(command, "reboot") == 0) {
+    savePending();
     board.reboot(); // doesn't return
     return true;
   }
 
   if (strcmp(command, "poweroff") == 0 || strcmp(command, "shutdown") == 0) {
+    savePending();
     board.powerOff(); // doesn't return
     return true;
   }
@@ -2611,9 +2622,9 @@ void MyMesh::loop() {
   }
 
   // is there are pending dirty contacts write needed?
-  if (dirty_contacts_expiry && millisHasNowPassed(dirty_contacts_expiry)) {
+  if ((dirty_contacts_expiry && millisHasNowPassed(dirty_contacts_expiry)) ||
+      (heard_contacts_expiry && millisHasNowPassed(heard_contacts_expiry))) {
     saveContacts();
-    dirty_contacts_expiry = 0;
   }
 }
 

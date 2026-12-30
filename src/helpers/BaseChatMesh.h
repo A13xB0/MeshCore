@@ -108,6 +108,7 @@ protected:
   virtual bool shouldOverwriteWhenFull() const { return false; }
   virtual uint8_t getAutoAddMaxHops() const { return 0; }  // 0 = no limit, 1 = direct (0 hops), N = up to N-1 hops
   virtual void onContactOverwrite(const uint8_t* pub_key) {};
+  virtual void onContactAdded(const ContactInfo& contact) {}   // auto-added from an advert
   virtual void onDiscoveredContact(ContactInfo& contact, bool is_new, uint8_t path_len, const uint8_t* path) = 0;
   virtual ContactInfo* processAck(const uint8_t *data) = 0;
   virtual void onContactPathUpdated(const ContactInfo& contact) = 0;
@@ -183,6 +184,7 @@ public:
   int findChannelIdx(const mesh::GroupChannel& ch);
 
   virtual void savePrefs() { }
+  virtual void savePending() { }   // write anything still waiting, before power goes
   virtual void enterCLIRescue() { }
 
   void loop();
