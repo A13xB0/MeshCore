@@ -2,6 +2,10 @@
 #include <Utils.h>
 #include <helpers/UTF8Helpers.h>
 
+#ifndef ADVERT_COPY_MAX_AGE
+  #define ADVERT_COPY_MAX_AGE   (12*60*60)   // secs
+#endif
+
 #ifndef SERVER_RESPONSE_DELAY
   #define SERVER_RESPONSE_DELAY   300
 #endif
@@ -120,6 +124,21 @@ void BaseChatMesh::populateContactFromAdvert(ContactInfo& ci, const mesh::Identi
   ci.lastmod = getRTCClock()->getCurrentTime();
 }
 
+// true if the stored advert says the same thing and is recent enough to share
+bool BaseChatMesh::isAdvertStored(const mesh::Identity& id, uint32_t timestamp, const uint8_t* app_data, size_t app_data_len) {
+  uint8_t raw[MAX_TRANS_UNIT + 1];
+  mesh::Packet old;
+  int len = getBlobByKey(id.pub_key, PUB_KEY_SIZE, raw);
+  if (len == 0 || !old.readFrom(raw, len)) return false;
+
+  const int hdr = PUB_KEY_SIZE + 4 + SIGNATURE_SIZE;
+  if (old.payload_len != hdr + app_data_len || memcmp(&old.payload[hdr], app_data, app_data_len) != 0) return false;
+
+  uint32_t old_timestamp;
+  memcpy(&old_timestamp, &old.payload[PUB_KEY_SIZE], 4);
+  return timestamp - old_timestamp < ADVERT_COPY_MAX_AGE;
+}
+
 void BaseChatMesh::onAdvertRecv(mesh::Packet* packet, const mesh::Identity& id, uint32_t timestamp, const uint8_t* app_data, size_t app_data_len) {
   AdvertDataParser parser(app_data, app_data_len);
   if (!(parser.isValid() && parser.hasName())) {
@@ -194,7 +213,9 @@ void BaseChatMesh::onAdvertRecv(mesh::Packet* packet, const mesh::Identity& id, 
   }
 
   // update
-  putBlobByKey(id.pub_key, PUB_KEY_SIZE, temp_buf, plen);
+  if (!isAdvertStored(id, timestamp, app_data, app_data_len)) {
+    putBlobByKey(id.pub_key, PUB_KEY_SIZE, temp_buf, plen);
+  }
   StrHelper::strncpy(from->name, parser.getName(), sizeof(from->name));
   from->type = parser.getType();
   if (parser.hasLatLon()) {
