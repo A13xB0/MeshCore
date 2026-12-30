@@ -106,6 +106,7 @@ public:
     _prefs.node_lon = sensors.node_lon;
     _store->savePrefs(_prefs);
     _prefs.clearDirty();
+    location_dirty = false;
   }
 
 protected:
@@ -214,6 +215,7 @@ private:
   // helpers, short-cuts
   void saveChannels() { _store->saveChannels(this); }
   void saveContacts();
+  void saveLocation();
 
   DataStore* _store;
   NodePrefs _prefs;
@@ -237,6 +239,9 @@ private:
   uint8_t *sign_data;
   uint32_t sign_data_len;
   unsigned long dirty_contacts_expiry;
+  unsigned long location_window_end;
+  uint8_t location_writes_left;
+  bool location_dirty;
 
   TransportKey send_scope;
 
