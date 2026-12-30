@@ -110,6 +110,8 @@
 #define DIRECT_SEND_PERHOP_FACTOR       6.0f
 #define DIRECT_SEND_PERHOP_EXTRA_MILLIS 250
 #define LAZY_CONTACTS_WRITE_DELAY       5000
+#define LOCATION_WRITE_WINDOW           (12*60*60*1000UL)
+#define LOCATION_WRITES_PER_WINDOW      4
 
 #define PUBLIC_GROUP_PSK                "izOH6cXN6mrJ5e26oRXNcg=="
 
@@ -900,6 +902,8 @@ MyMesh::MyMesh(mesh::Radio &radio, mesh::RNG &rng, mesh::RTCClock &rtc, SimpleMe
   next_ack_idx = 0;
   sign_data = NULL;
   dirty_contacts_expiry = 0;
+  location_window_end = 0;
+  location_dirty = false;
   memset(advert_paths, 0, sizeof(advert_paths));
   memset(send_scope.key, 0, sizeof(send_scope.key));
   send_unscoped = false;
@@ -1269,7 +1273,7 @@ void MyMesh::handleCmdFrame(size_t len) {
     if (lat <= 90 * 1E6 && lat >= -90 * 1E6 && lon <= 180 * 1E6 && lon >= -180 * 1E6) {
       sensors.node_lat = ((double)lat) / 1000000.0;
       sensors.node_lon = ((double)lon) / 1000000.0;
-      savePrefs();
+      saveLocation();
       writeOKFrame();
     } else {
       writeErrFrame(ERR_CODE_ILLEGAL_ARG); // invalid geo coordinate
@@ -1509,6 +1513,7 @@ void MyMesh::handleCmdFrame(size_t len) {
     if (dirty_contacts_expiry) { // is there are pending dirty contacts write needed?
       saveContacts();
     }
+    if (location_dirty) savePrefs();
     board.reboot();
   } else if (cmd_frame[0] == CMD_GET_BATT_AND_STORAGE) {
     uint8_t reply[11];
@@ -2062,6 +2067,21 @@ static bool save_filter(const ContactInfo& c) {
   return c.type != ADV_TYPE_NONE;   // don't save the transient/anon entries
 }
 
+// A save rewrites all the settings, and an app can send a location every few seconds
+void MyMesh::saveLocation() {
+  location_dirty = sensors.node_lat != _prefs.node_lat || sensors.node_lon != _prefs.node_lon;
+  if (!location_dirty) return;
+
+  if (!location_window_end) {
+    location_window_end = futureMillis(LOCATION_WRITE_WINDOW);
+    location_writes_left = LOCATION_WRITES_PER_WINDOW;
+  }
+  if (location_writes_left > 0) {
+    location_writes_left--;
+    savePrefs();
+  }
+}
+
 void MyMesh::saveContacts() {
   _store->saveContacts(this, save_filter);
 }
@@ -2608,6 +2628,11 @@ void MyMesh::loop() {
     // display + long-press), so serve config commands on the otherwise unused USB serial
     checkCLIRescueCmd();
 #endif
+  }
+
+  if (location_window_end && millisHasNowPassed(location_window_end)) {
+    location_window_end = 0;
+    if (location_dirty) saveLocation();
   }
 
   // is there are pending dirty contacts write needed?
