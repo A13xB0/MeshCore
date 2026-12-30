@@ -623,6 +623,8 @@ void UITask::shutdown(bool restart){
 
   #endif // PIN_BUZZER
 
+  the_mesh->savePending();
+
   if (restart) {
     _board->reboot();
   } else {

@@ -101,6 +101,7 @@ public:
   void handleCmdFrame(size_t len);
 
   void enterCLIRescue() override;
+  void savePending() override;
   void savePrefs() override {
     _prefs.node_lat = sensors.node_lat;
     _prefs.node_lon = sensors.node_lon;
@@ -134,6 +135,7 @@ protected:
   void onContactsFull() override;
   void onContactOverwrite(const uint8_t* pub_key) override;
   bool onContactPathRecv(ContactInfo& from, uint8_t* in_path, uint8_t in_path_len, uint8_t* out_path, uint8_t out_path_len, uint8_t extra_type, uint8_t* extra, uint8_t extra_len) override;
+  void onContactAdded(const ContactInfo& contact) override;
   void onDiscoveredContact(ContactInfo &contact, bool is_new, uint8_t path_len, const uint8_t* path) override;
   void onContactPathUpdated(const ContactInfo &contact) override;
   ContactInfo* processAck(const uint8_t *data) override;
@@ -236,7 +238,7 @@ private:
   uint8_t app_target_ver;
   uint8_t *sign_data;
   uint32_t sign_data_len;
-  unsigned long dirty_contacts_expiry;
+  unsigned long dirty_contacts_expiry, heard_contacts_expiry;
 
   TransportKey send_scope;
 
